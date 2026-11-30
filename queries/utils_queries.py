@@ -23,6 +23,7 @@ warnings.filterwarnings(
 )
 
 import os
+import csv
 import json
 import random
 import numpy as np
@@ -562,56 +563,115 @@ def load_mesh_dict(path):
 
 
 def load_gene_dict(path):
-    """
-    Load HGNC TSV file into a dictionary mapping hgnc_id -> {symbol, synonyms}.
-    Expected TSV header contains columns: hgnc_id, symbol, alias_symbol.
-    Normalization:
-      - symbol is normalized via normalize_gene
-      - alias_symbol is split by comma and normalized; short or numeric aliases are discarded
-    Returns:
-      dict: hgnc_id -> {"symbol": normalized_symbol, "synonyms": [normalized_syns]}
+    """Load the HGNC complete-set TSV.
+
+    The official ``symbol`` is the canonical value. Both ``alias_symbol`` and
+    ``prev_symbol`` are treated as valid synonyms. HGNC stores multiple values
+    in those fields separated by ``|`` and may quote the whole TSV field.
     """
     gene_dict = {}
 
-    with open(path, "r", encoding="utf-8") as f:
-        header = f.readline().strip().split("\t")
+    with open(path, "r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(
+            file,
+            delimiter="\t",
+            quotechar='"',
+        )
 
-        idx_id = header.index("hgnc_id")
-        idx_symbol = header.index("symbol")
-        idx_synonyms = header.index("alias_symbol")
+        required_columns = {
+            "hgnc_id",
+            "symbol",
+            "alias_symbol",
+            "prev_symbol",
+        }
+        fieldnames = set(reader.fieldnames or [])
+        missing_columns = required_columns - fieldnames
+        if missing_columns:
+            raise ValueError(
+                "Missing HGNC columns: "
+                + ", ".join(sorted(missing_columns))
+            )
 
-        for line in f:
-            parts = line.strip().split("\t")
-            if len(parts) <= max(idx_id, idx_symbol, idx_synonyms):
+        for row in reader:
+            hgnc_id = (row.get("hgnc_id") or "").strip()
+            symbol = normalize_gene(row.get("symbol"))
+
+            if not hgnc_id or not symbol:
                 continue
 
-            hgnc_id = parts[idx_id]
-            symbol = normalize_gene(parts[idx_symbol])
-            syns_raw = parts[idx_synonyms]
+            synonyms = set()
+            for column in ("alias_symbol", "prev_symbol"):
+                raw_value = (row.get(column) or "").strip()
+                if not raw_value:
+                    continue
 
-            synonyms = []
-            if syns_raw:
-                for s in syns_raw.split(","):
-                    s_norm = normalize_gene(s)
-
-                    # Heuristics to filter out noisy aliases:
-                    if len(s_norm) < 4:
+                for value in raw_value.split("|"):
+                    synonym = normalize_gene(value)
+                    if not synonym or synonym == symbol:
                         continue
-                    if s_norm in symbol:
+                    if synonym.isdigit():
                         continue
-                    if symbol in s_norm:
-                        continue
-                    if s_norm.isdigit():
-                        continue
-
-                    synonyms.append(s_norm)
+                    synonyms.add(synonym)
 
             gene_dict[hgnc_id] = {
                 "symbol": symbol,
-                "synonyms": synonyms
+                "synonyms": sorted(synonyms),
             }
 
     return gene_dict
+
+
+def build_gene_reverse_map(gene_dict):
+    """Map unambiguous HGNC symbols and aliases to the official symbol.
+
+    Official symbols always map to themselves. An alias shared by multiple
+    HGNC records is deliberately omitted to avoid assigning it to the wrong
+    gene merely because one row was processed last.
+    """
+    if not gene_dict:
+        return {}
+
+    official_symbols = set()
+    alias_targets = defaultdict(set)
+
+    for info in gene_dict.values():
+        symbol = normalize_gene(info.get("symbol"))
+        if not symbol:
+            continue
+
+        official_symbols.add(symbol)
+        for alias in info.get("synonyms", []):
+            alias_norm = normalize_gene(alias)
+            if alias_norm and alias_norm != symbol:
+                alias_targets[alias_norm].add(symbol)
+
+    reverse_map = {
+        symbol: symbol
+        for symbol in official_symbols
+    }
+
+    for alias, targets in alias_targets.items():
+        if alias in official_symbols:
+            continue
+        if len(targets) == 1:
+            reverse_map[alias] = next(iter(targets))
+
+    return reverse_map
+
+
+def canonicalize_gene(gene, gene_dict=None, gene_rev_map=None):
+    """Return the official HGNC symbol for a symbol or alias when known."""
+    gene_norm = normalize_gene(gene) or ""
+    if not gene_norm:
+        return ""
+
+    reverse_map = gene_rev_map
+    if reverse_map is None and gene_dict:
+        reverse_map = build_gene_reverse_map(gene_dict)
+    if reverse_map is None:
+        reverse_map = globals().get("GENE_REV_MAP")
+
+    return reverse_map.get(gene_norm, gene_norm) if reverse_map else gene_norm
 
 
 # =========================================================
@@ -1402,6 +1462,37 @@ def _get_disease_synonyms(gold):
     return sorted(syns)
 
 
+def get_disease_match_candidates(gold):
+    """Return the gold disease and all MeSH synonyms as unique candidates."""
+    gold_raw = "" if gold is None else str(gold).strip()
+    if not gold_raw:
+        return []
+
+    raw_candidates = [gold_raw]
+    try:
+        raw_candidates.extend(_get_disease_synonyms(gold_raw))
+    except Exception:
+        pass
+
+    candidates = []
+    seen = set()
+    gold_norm = umls_norm(gold_raw)
+
+    for value in raw_candidates:
+        value = "" if value is None else str(value).strip()
+        value_norm = umls_norm(value)
+        if not value_norm or value_norm in seen:
+            continue
+        seen.add(value_norm)
+        candidates.append({
+            "text": value,
+            "norm": value_norm,
+            "is_gold": value_norm == gold_norm,
+        })
+
+    return candidates
+
+
 def _get_gene_synonyms(gold, gene_dict):
     """
     Return known HGNC synonyms for the gold (excluding the gold itself).
@@ -1437,141 +1528,199 @@ def _looks_like_spurious_prefix_match(a, b):
     return longer.startswith(shorter) and length_ratio < 0.5
 
 
-def semantic_match(pred, gold, task=None, threshold=0.80, gene_dict=None):
+def semantic_match(pred, gold, task=None, threshold=0.80, gene_dict=None, gene_rev_map=None):
+    """Compare a prediction with gold plus task-specific dictionary synonyms.
+
+    Subject-Centric uses HGNC official symbols and aliases. Relation-Centric
+    uses canonical relation names and their configured synonyms. Object-Centric
+    uses the gold disease and all MeSH synonyms. Canonical matches are accepted
+    directly; Jaro-Winkler is a fallback only for relation/object tasks.
     """
-    Compare pred against gold using Jaro-Winkler only for relation/object,
-    and exact canonical match for subject (genes).
-    Returns (ok: bool, info: dict) with keys "jw", "score", "matched_synonym".
-    """
-    # Defensive normalization of inputs
     pred_raw = "" if pred is None else str(pred).strip()
     gold_raw = "" if gold is None else str(gold).strip()
 
-    pred_clean = pred_raw.lower().replace("_", " ")
-    gold_clean = gold_raw.lower().replace("_", " ")
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        threshold = 0.80
 
-    # SUBJECT / GENE: exact canonical match only
+    def result(correct=False, score=0.0, canonical=False,
+               match_type="no_match", matched_synonym=None,
+               best_candidate=None):
+        return bool(correct), {
+            "jw": float(score),
+            "score": float(score),
+            "correct": bool(correct),
+            "canonical_match": bool(canonical),
+            "match_type": match_type,
+            "matched_synonym": matched_synonym,
+            "best_candidate": best_candidate,
+            "threshold": threshold,
+        }
+
+    if not pred_raw or not gold_raw or pred_raw == "PARSE_ERROR":
+        return result()
+
     if task == "subject_centric":
         pred_norm = normalize_gene(pred_raw) or ""
         gold_norm = normalize_gene(gold_raw) or ""
+        pred_canon = canonicalize_gene(
+            pred_raw, gene_dict=gene_dict, gene_rev_map=gene_rev_map
+        )
+        gold_canon = canonicalize_gene(
+            gold_raw, gene_dict=gene_dict, gene_rev_map=gene_rev_map
+        )
+        canonical = bool(pred_canon) and pred_canon == gold_canon
+        if not canonical:
+            return result()
 
-        # Build local reverse map from gene_dict if provided
-        gene_map = None
-        if gene_dict:
-            try:
-                gm = {}
-                for info in gene_dict.values():
-                    sym = info.get("symbol")
-                    if sym:
-                        sym_norm = normalize_gene(sym)
-                        gm[sym_norm] = sym_norm
-                    for s in info.get("synonyms", []):
-                        s_norm = normalize_gene(s)
-                        if s_norm:
-                            gm[s_norm] = normalize_gene(info.get("symbol") or s_norm)
-                gene_map = gm
-            except Exception:
-                gene_map = None
+        exact = pred_norm == gold_norm
+        return result(
+            True,
+            1.0,
+            True,
+            "exact_match" if exact else "canonical_synonym",
+            None if exact else pred_raw,
+            gold_raw,
+        )
 
-        # Prefer global GENE_REV_MAP if present
-        if "GENE_REV_MAP" in globals() and globals().get("GENE_REV_MAP"):
-            gene_map = globals().get("GENE_REV_MAP")
+    if task == "relation_centric":
+        gold_canonical = normalize_with_synonyms(gold_raw, RELATION_SYNONYMS)
+        pred_canonical = normalize_with_synonyms(pred_raw, RELATION_SYNONYMS)
+        raw_candidates = [gold_raw, str(gold_canonical)]
+        raw_candidates.extend(RELATION_SYNONYMS.get(gold_canonical, []))
 
-        pred_canon = gene_map.get(pred_norm, pred_norm) if gene_map else pred_norm
-        gold_canon = gold_norm
+        def normalize(value):
+            return re.sub(
+                r"\s+", " ", str(value).lower().replace("_", " ")
+            ).strip()
 
-        ok = (pred_canon == gold_canon)
-        jw = 1.0 if ok else 0.0
-        matched = pred_raw if ok and pred_norm != gold_canon else None
+        canonical = normalize(pred_canonical) == normalize(gold_canonical)
+        canonical_candidate = pred_raw if canonical else None
 
-        return ok, {
-            "jw": float(jw),
-            "score": float(jw),
-            "matched_synonym": matched
-        }
+    elif task == "object_centric":
+        candidate_records = get_disease_match_candidates(gold_raw)
+        raw_candidates = [item["text"] for item in candidate_records]
+        normalize = umls_norm
+        pred_norm = normalize(pred_raw)
+        canonical_record = next(
+            (item for item in candidate_records if item["norm"] == pred_norm),
+            None,
+        )
+        canonical = canonical_record is not None
+        canonical_candidate = (
+            canonical_record["text"] if canonical_record is not None else None
+        )
 
-    # RELATION / OBJECT: synonym expansion + JW only
-    gold_syns = [gold_raw]
-
-    if task == "object_centric":
-        if "_get_disease_synonyms" in globals() and callable(globals().get("_get_disease_synonyms")):
-            try:
-                extra = _get_disease_synonyms(gold_raw)
-                if extra:
-                    gold_syns = [gold_raw] + extra
-            except Exception:
-                gold_syns = [gold_raw]
-    elif task == "relation_centric":
-        try:
-            rel_list = RELATION_SYNONYMS.get(gold_raw, [])
-            gold_syns = [gold_raw] + rel_list
-        except Exception:
-            gold_syns = [gold_raw]
     else:
-        gold_syns = [gold_raw]
+        raw_candidates = [gold_raw]
 
+        def normalize(value):
+            return re.sub(
+                r"\s+", " ", str(value).lower().replace("_", " ")
+            ).strip()
+
+        canonical = normalize(pred_raw) == normalize(gold_raw)
+        canonical_candidate = gold_raw if canonical else None
+
+    candidates = []
+    seen = set()
+    for candidate in raw_candidates:
+        candidate = "" if candidate is None else str(candidate).strip()
+        candidate_norm = normalize(candidate)
+        if not candidate_norm or candidate_norm in seen:
+            continue
+        seen.add(candidate_norm)
+        candidates.append((candidate, candidate_norm))
+
+    pred_clean = normalize(pred_raw)
     best_score = 0.0
-    best_syn = None
+    best_candidate = None
 
-    for gs in gold_syns:
-        gs_clean = (gs or "").lower().replace("_", " ")
-
+    for candidate_text, candidate_clean in candidates:
         try:
-            jw = JaroWinkler.normalized_similarity(pred_clean, gs_clean)
+            score = float(
+                JaroWinkler.normalized_similarity(pred_clean, candidate_clean)
+            )
         except Exception:
             try:
-                jw = JaroWinkler.similarity(pred_clean, gs_clean)
+                score = float(JaroWinkler.similarity(pred_clean, candidate_clean))
             except Exception:
-                jw = 1.0 if pred_clean == gs_clean else 0.0
-
-        score = float(jw)
+                score = 1.0 if pred_clean == candidate_clean else 0.0
 
         if score > best_score:
             best_score = score
-            best_syn = gs
+            best_candidate = candidate_text
 
-    ok = best_score >= threshold
+    if canonical:
+        exact = normalize(pred_raw) == normalize(gold_raw)
+        return result(
+            True,
+            best_score,
+            True,
+            "exact_match" if exact else "canonical_synonym",
+            None if exact else canonical_candidate,
+            canonical_candidate or best_candidate,
+        )
 
-    return ok, {
-        "jw": float(best_score),
-        "score": float(best_score),
-        "matched_synonym": best_syn if ok else None
-    }
-
-
+    fuzzy = best_score >= threshold
+    return result(
+        fuzzy,
+        best_score,
+        False,
+        "fuzzy_match" if fuzzy else "no_match",
+        None,
+        best_candidate,
+    )
 
 
 # =========================================================
 # METRICS
 # =========================================================
 
-def compute_metrics(gold_all, pred_all, sms_scores, sms_threshold=0.80):
-    """
-    Compute simple evaluation metrics:
-      - EM (exact match) between pred and gold (case-insensitive)
-      - SMS: fraction of examples with sms_scores >= sms_threshold
-      - precision and recall derived from SMS counts (approximate for this use-case)
-    Returns:
-      dict with keys: em, sms, precision, recall
-    """
-    if len(gold_all) == 0:
-        return {"em": 0.0, "sms": 0.0, "precision": 0.0, "recall": 0.0}
+def compute_metrics(
+    gold_all,
+    pred_all,
+    sms_scores,
+    sms_threshold=0.80,
+    sms_correct_flags=None,
+):
+    """Compute exact match, semantic accuracy and mean Jaro-Winkler."""
+    n = len(gold_all)
+    if n == 0:
+        return {
+            "em": 0.0,
+            "sms": 0.0,
+            "mean_jw": 0.0,
+            "num_examples": 0,
+        }
 
-    em_correct = sum(int(p.strip().lower() == g.strip().lower())
-                     for p, g in zip(pred_all, gold_all))
-    em = em_correct / len(gold_all)
+    if len(pred_all) != n or len(sms_scores) != n:
+        raise ValueError(
+            "gold_all, pred_all and sms_scores must have the same length."
+        )
 
-    sms_correct = sum(int(s >= sms_threshold) for s in sms_scores)
-    sms = sms_correct / len(gold_all)
+    em_correct = sum(
+        int(str(pred).strip().lower() == str(gold).strip().lower())
+        for pred, gold in zip(pred_all, gold_all)
+    )
+    scores = [float(score) for score in sms_scores]
 
-    TP = sms_correct
-    FP = len(gold_all) - sms_correct
-    FN = FP
+    if sms_correct_flags is None:
+        decisions = [score >= sms_threshold for score in scores]
+    else:
+        if len(sms_correct_flags) != n:
+            raise ValueError(
+                "sms_correct_flags must contain one decision per example."
+            )
+        decisions = [bool(value) for value in sms_correct_flags]
 
-    precision = TP / (TP + FP + 1e-9)
-    recall = TP / (TP + FN + 1e-9)
-
-    return {"em": em, "sms": sms, "precision": precision, "recall": recall}
+    return {
+        "em": em_correct / n,
+        "sms": sum(decisions) / n,
+        "mean_jw": sum(scores) / len(scores) if scores else 0.0,
+        "num_examples": n,
+    }
 
 
 # =========================================================

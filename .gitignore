@@ -1,4 +1,4 @@
-# Virtualenvs and Python artifacts
+# Virtual environments and Python artifacts
 .venv/
 venv/
 __pycache__/
@@ -6,7 +6,7 @@ __pycache__/
 *.pyo
 *.pyd
 
-# Local IDE
+# Local IDE settings
 .vscode/
 .idea/
 
@@ -17,21 +17,33 @@ __pycache__/
 *.bin
 
 # Project-specific heavy files and folders
-mesh_indices.pkl
+queries/mesh_indices.pkl
 sentence/data/
 factoid/data/
-queries/results/
 
-# Big data folders to ignore
+# Generated query outputs
+queries/hyperparameter_results/
+queries/results/
+queries/retrieval_graphs/
+
+# Generated test outputs
+test_results/
+
+# Big data folders
 genes/
 mesh/
 
-# Generated reports and dumps (ignore these outputs)
+# Generated reports and dumps outside ignored output folders
 final_report.json
 qualitative_dump_full.json
 qualitative_positive.json
 qualitative_negative.json
 results_table.png
 
-# Misc
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
 *.log
