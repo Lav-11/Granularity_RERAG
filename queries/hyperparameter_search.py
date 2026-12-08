@@ -71,7 +71,7 @@ SMS_THRESHOLDS = sorted(
 # Thresholds are evaluated offline.
 RUN_THRESHOLD = 0.80
 
-
+# The runners are executed once per top-k.
 def run_runner(script, num_queries, top_k=None):
     cmd = [
         sys.executable,
