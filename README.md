@@ -2,7 +2,7 @@
 
 This module implements the granularity‑aware retrieval and re‑ranking pipeline used inside the broader **GDA‑Extraction** project. It provides proposition‑level and factoid‑level retrieval, entity normalization, synonym expansion, and evaluation utilities.
 
-This repository contains the complete implementation used for the experiments presented in the companion Master's thesis, *The Impact of Retrieval Granularity on Biomedical RAG*, available at: **https://github.com/Lav-11/Granularity_RERAG_paper/**.
+This repository contains the complete implementation used for the experiments presented in the companion Master's thesis, *The Impact of Retrieval Granularity on Biomedical RAG*, available at: **[Granularity_RERAG_paper](https://github.com/Lav-11/Granularity_RERAG_paper)**.
 
 ## How it works
 
