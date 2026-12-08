@@ -2,6 +2,8 @@
 
 This module implements the granularity‑aware retrieval and re‑ranking pipeline used inside the broader **GDA‑Extraction** project. It provides proposition‑level and factoid‑level retrieval, entity normalization, synonym expansion, and evaluation utilities.
 
+This repository contains the complete implementation used for the experiments presented in the companion Master's thesis, *The Impact of Retrieval Granularity on Biomedical RAG*, available at: **https://github.com/Lav-11/The-Impact-of-Retrieval-Granularity-on-Biomedical-RAG**.
+
 ## How it works
 
 The pipeline evaluates how well an LLM (llama3:8b, served locally through Ollama) answers gene–disease–relation questions, under three retrieval conditions and three question types, and reports how semantically close each answer is to the gold label.
